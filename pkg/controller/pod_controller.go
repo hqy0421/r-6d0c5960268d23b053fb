@@ -78,6 +78,12 @@ func (r *PodReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.R
 		return ctrl.Result{}, err
 	}
 
+	// Revalidate previously published series against the current pod instance
+	// and container/image configuration. Observations that can no longer be
+	// matched (recreated pod with a new UID, removed container, changed image)
+	// are invalidated here, without touching the other still-valid containers.
+	r.Metrics.PruneStaleContainers(pod)
+
 	// Perform the version check
 	if err := r.sync(ctx, pod); err != nil {
 		log.Error(err, "Failed to process pod")

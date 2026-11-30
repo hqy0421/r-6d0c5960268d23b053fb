@@ -11,6 +11,7 @@ import (
 
 	"github.com/jetstack/version-checker/pkg/api"
 	"github.com/jetstack/version-checker/pkg/controller/options"
+	"github.com/jetstack/version-checker/pkg/metrics"
 	versionerrors "github.com/jetstack/version-checker/pkg/version/errors"
 )
 
@@ -48,9 +49,21 @@ func (c *PodReconciler) syncContainer(ctx context.Context,
 	container *corev1.Container,
 	containerType string,
 ) error {
+	// Capture the observation identity before any registry lookup. A query that
+	// returns late is only published if the same pod instance (UID) and image
+	// configuration still own this container.
+	obs := metrics.Observation{
+		Namespace:     pod.Namespace,
+		Pod:           pod.Name,
+		PodUID:        pod.UID,
+		Container:     container.Name,
+		ContainerType: containerType,
+		Image:         container.Image,
+	}
+
 	// If not enabled, exit early
 	if !builder.IsEnabled(c.defaultTestAll, container.Name) {
-		c.Metrics.RemoveImage(pod.Namespace, pod.Name, container.Name, containerType)
+		c.Metrics.RemoveImage(obs)
 		return nil
 	}
 
@@ -63,7 +76,7 @@ func (c *PodReconciler) syncContainer(ctx context.Context,
 	log = log.WithField("container", container.Name)
 	log.Debug("processing container image")
 
-	err = c.checkContainer(ctx, log, pod, container, containerType, opts)
+	err = c.checkContainer(ctx, log, obs, pod, container, opts)
 	// Don't re-sync, if no version found meeting search criteria
 	if versionerrors.IsNoVersionFound(err) {
 		log.Error(err.Error())
@@ -80,20 +93,20 @@ func (c *PodReconciler) syncContainer(ctx context.Context,
 // checkContainer will check the given container and options, and update
 // metrics according to the result.
 func (c *PodReconciler) checkContainer(ctx context.Context, log *logrus.Entry,
+	obs metrics.Observation,
 	pod *corev1.Pod,
 	container *corev1.Container,
-	containerType string,
 	opts *api.Options,
 ) error {
 	startTime := time.Now()
 	defer func() {
-		c.Metrics.RegisterImageDuration(pod.Namespace, pod.Name, container.Name, container.Image, startTime)
+		c.Metrics.RegisterImageDuration(obs, startTime)
 	}()
 
 	result, err := c.VersionChecker.Container(ctx, log, pod, container, opts)
 	if err != nil {
 		// Report the error using ErrorsReporting
-		c.Metrics.ReportError(pod.Namespace, pod.Name, container.Name, container.Image)
+		c.Metrics.ReportError(obs)
 		return err
 	}
 
@@ -110,22 +123,19 @@ func (c *PodReconciler) checkContainer(ctx context.Context, log *logrus.Entry,
 			result.ImageURL, result.CurrentVersion, result.LatestVersion)
 	}
 
-	c.Metrics.AddImage(pod.Namespace, pod.Name,
-		container.Name, containerType,
-		result.ImageURL, result.IsLatest,
+	// Metric labels carry the (possibly overridden) result URL; admission of
+	// the observation is still governed by the pod's spec image and UID.
+	obs.MetricImage = result.ImageURL
+
+	c.Metrics.AddImage(obs,
+		result.IsLatest,
 		result.CurrentVersion, result.LatestVersion,
 	)
 
-	c.Metrics.ImageTimestamp(pod.Namespace, pod.Name,
-		container.Name, containerType,
-		result.ImageURL, result.Timestamp,
-	)
+	c.Metrics.ImageTimestamp(obs, result.Timestamp)
 
 	if result.Available != nil {
-		c.Metrics.ImageAvailable(pod.Namespace, pod.Name,
-			container.Name, containerType,
-			result.ImageURL, *result.Available,
-		)
+		c.Metrics.ImageAvailable(obs, *result.Available)
 	}
 
 	return nil

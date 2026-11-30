@@ -39,6 +39,11 @@ type Metrics struct {
 	roundTripper *RoundTripper
 
 	mu sync.Mutex
+
+	// owners tracks the pod instance (UID) and image configuration that last
+	// owned each container's metric series. It is the source of truth for
+	// invalidating observations that no longer match the current pod state.
+	owners map[containerKey]containerOwner
 }
 
 // func New(log *logrus.Entry, reg ctrmetrics.RegistererGatherer, kubeClient k8sclient.Client) *Metrics {
@@ -130,19 +135,25 @@ func New(log *logrus.Entry, reg ctrmetrics.RegistererGatherer, cache k8sclient.R
 		containerImageTimestamp: containerImageTimestamp,
 		containerImageAvailable: containerImageAvailable,
 		roundTripper:            NewRoundTripper(reg),
+
+		owners: make(map[containerKey]containerOwner),
 	}
 }
 
-func (m *Metrics) AddImage(namespace, pod, container, containerType, imageURL string, isLatest bool, currentVersion, latestVersion string) {
+func (m *Metrics) AddImage(o Observation, isLatest bool, currentVersion, latestVersion string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	if !m.admitObservation(context.Background(), o) {
+		return
+	}
 
 	isLatestF := 0.0
 	if isLatest {
 		isLatestF = 1.0
 	}
 
-	labels := buildContainerPartialLabels(namespace, pod, container, containerType)
+	labels := buildContainerPartialLabels(o.Namespace, o.Pod, o.Container, o.ContainerType)
 
 	// Remove any existing "current state" gauge series for this container before
 	// registering the newest values. Otherwise each version change leaves behind
@@ -151,30 +162,23 @@ func (m *Metrics) AddImage(namespace, pod, container, containerType, imageURL st
 	m.containerImageChecked.DeletePartialMatch(labels)
 
 	m.containerImageVersion.With(
-		buildFullLabels(namespace, pod, container, containerType, imageURL, currentVersion, latestVersion),
+		buildFullLabels(o.Namespace, o.Pod, o.Container, o.ContainerType, o.metricImage(), currentVersion, latestVersion),
 	).Set(isLatestF)
 
 	// Bump last updated timestamp
 	m.containerImageChecked.With(
-		buildLastUpdatedLabels(namespace, pod, container, containerType, imageURL),
+		buildLastUpdatedLabels(o.Namespace, o.Pod, o.Container, o.ContainerType, o.metricImage()),
 	).Set(float64(time.Now().Unix()))
 }
 
-func (m *Metrics) RemoveImage(namespace, pod, container, containerType string) {
+func (m *Metrics) RemoveImage(o Observation) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	total := 0
 
-	labels := buildContainerPartialLabels(namespace, pod, container, containerType)
+	m.deleteContainerMetrics(o.Namespace, o.Pod, o.Container, o.ContainerType)
+	m.removeOwner(o.Namespace, o.Pod, o.Container, o.ContainerType)
 
-	total += m.containerImageVersion.DeletePartialMatch(labels)
-	total += m.containerImageDuration.DeletePartialMatch(labels)
-	total += m.containerImageChecked.DeletePartialMatch(labels)
-	total += m.containerImageErrors.DeletePartialMatch(labels)
-	total += m.containerImageTimestamp.DeletePartialMatch(labels)
-	total += m.containerImageAvailable.DeletePartialMatch(labels)
-
-	m.log.Infof("Removed %d metrics for image %s/%s/%s (%s)", total, namespace, pod, container, containerType)
+	m.log.Infof("Removed metrics for image %s/%s/%s (%s)", o.Namespace, o.Pod, o.Container, o.ContainerType)
 }
 
 func (m *Metrics) RemovePod(namespace, pod string) {
@@ -201,50 +205,49 @@ func (m *Metrics) RemovePod(namespace, pod string) {
 		buildPodPartialLabels(namespace, pod),
 	)
 
+	m.removePodOwners(namespace, pod)
+
 	m.log.Infof("Removed %d metrics for pod %s/%s", total, namespace, pod)
 }
 
-func (m *Metrics) RegisterImageDuration(namespace, pod, container, image string, startTime time.Time) {
+func (m *Metrics) RegisterImageDuration(o Observation, startTime time.Time) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if !m.PodExists(context.Background(), namespace, pod) {
-		m.log.WithField("metric", "RegisterImageDuration").Warnf("pod %s/%s not found, not registering error", namespace, pod)
+	if !m.admitObservation(context.Background(), o) {
 		return
 	}
 
 	m.containerImageDuration.WithLabelValues(
-		namespace, pod, container, image,
+		o.Namespace, o.Pod, o.Container, o.metricImage(),
 	).Set(time.Since(startTime).Seconds())
 }
 
-func (m *Metrics) ReportError(namespace, pod, container, imageURL string) {
+func (m *Metrics) ReportError(o Observation) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if !m.PodExists(context.Background(), namespace, pod) {
-		m.log.WithField("metric", "ReportError").Warnf("pod %s/%s not found, not registering error", namespace, pod)
+	if !m.admitObservation(context.Background(), o) {
 		return
 	}
 
 	m.containerImageErrors.WithLabelValues(
-		namespace, pod, container, imageURL,
+		o.Namespace, o.Pod, o.Container, o.metricImage(),
 	).Inc()
 }
 
-func (m *Metrics) ImageTimestamp(namespace, pod, container, containerType, imageURL string, timestamp time.Time) {
+func (m *Metrics) ImageTimestamp(o Observation, timestamp time.Time) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if !m.PodExists(context.Background(), namespace, pod) {
-		m.log.WithField("metric", "ImageTimestamp").Warnf("pod %s/%s not found, not registering timestamp", namespace, pod)
+	if !m.admitObservation(context.Background(), o) {
 		return
 	}
 
 	// Ensure we don't leave a stale timestamp series behind if the image label
 	// changes or if the registry stops reporting a valid creation time.
 	m.containerImageTimestamp.DeletePartialMatch(
-		buildContainerPartialLabels(namespace, pod, container, containerType),
+		buildContainerPartialLabels(o.Namespace, o.Pod, o.Container, o.ContainerType),
 	)
 
 	// An unpopulated time.Time has a huge negative Unix() value, and some
@@ -256,22 +259,21 @@ func (m *Metrics) ImageTimestamp(namespace, pod, container, containerType, image
 	}
 
 	m.containerImageTimestamp.With(
-		buildLastUpdatedLabels(namespace, pod, container, containerType, imageURL),
+		buildLastUpdatedLabels(o.Namespace, o.Pod, o.Container, o.ContainerType, o.metricImage()),
 	).Set(float64(timestamp.Unix()))
 }
 
-func (m *Metrics) ImageAvailable(namespace, pod, container, containerType, imageURL string, available bool) {
+func (m *Metrics) ImageAvailable(o Observation, available bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if !m.PodExists(context.Background(), namespace, pod) {
-		m.log.WithField("metric", "ImageAvailable").Warnf("pod %s/%s not found, not registering availability", namespace, pod)
+	if !m.admitObservation(context.Background(), o) {
 		return
 	}
 
 	// Ensure we don't leave stale series behind if the image label changes.
 	m.containerImageAvailable.DeletePartialMatch(
-		buildContainerPartialLabels(namespace, pod, container, containerType),
+		buildContainerPartialLabels(o.Namespace, o.Pod, o.Container, o.ContainerType),
 	)
 
 	value := 0.0
@@ -280,6 +282,6 @@ func (m *Metrics) ImageAvailable(namespace, pod, container, containerType, image
 	}
 
 	m.containerImageAvailable.With(
-		buildLastUpdatedLabels(namespace, pod, container, containerType, imageURL),
+		buildLastUpdatedLabels(o.Namespace, o.Pod, o.Container, o.ContainerType, o.metricImage()),
 	).Set(value)
 }
